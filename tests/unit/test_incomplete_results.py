@@ -19,8 +19,7 @@ PAGE3 = f"{BASE}/Specimen?subject=Patient/1&_count=2&page=3"
 
 
 def bundle(ids, next_url=None):
-    b = {"resourceType": "Bundle", "type": "searchset",
-         "entry": [{"resource": {"resourceType": "Specimen", "id": i}} for i in ids]}
+    b = {"resourceType": "Bundle", "type": "searchset", "entry": [{"resource": {"resourceType": "Specimen", "id": i}} for i in ids]}
     if next_url:
         b["link"] = [{"relation": "next", "url": next_url}]
     return b
@@ -103,35 +102,50 @@ def test_non_retryable_status_raises_immediately(httpx_mock: HTTPXMock, tmp_path
 
 
 GRAPH = {
-    "resourceType": "GraphDefinition", "id": "test-graph", "name": "TestGraph", "status": "active",
+    "resourceType": "GraphDefinition",
+    "id": "test-graph",
+    "name": "TestGraph",
+    "status": "active",
     "link": [{"sourceId": "Patient", "targetId": "Specimen", "path": "Patient.id", "params": "subject={ref}&_count=2"}],
 }
 
 
 @pytest.mark.httpx_mock(assert_all_responses_were_requested=False)
-def test_cli_run_exits_nonzero_on_incomplete(httpx_mock: HTTPXMock, tmp_path) -> None:
+def test_cli_run_exits_nonzero_on_incomplete(httpx_mock: HTTPXMock, tmp_path, monkeypatch) -> None:
     """`fq run` must exit non-zero and say the results are partial."""
     graph = tmp_path / "graph.json"
     graph.write_text(json.dumps(GRAPH))
-    httpx_mock.add_response(url=f"{BASE}/Patient?_id=1", json={"resourceType": "Bundle", "entry": [
-        {"resource": {"resourceType": "Patient", "id": "1"}}]})
+    httpx_mock.add_response(
+        url=f"{BASE}/Patient?_id=1",
+        json={"resourceType": "Bundle", "entry": [{"resource": {"resourceType": "Patient", "id": "1"}}]},
+    )
     first = f"{BASE}/Specimen?subject=Patient/1&_count=2"
     httpx_mock.add_response(url=first, json=bundle(["S1", "S2"], PAGE2))
     for _ in range(5):
         httpx_mock.add_response(url=PAGE2, status_code=500)
     import fhir_aggregator_client as fac
+
     orig = fac.GraphDefinitionRunner.__init__
 
     def fast_init(self, *a, **k):
         orig(self, *a, **k)
         self.retry_wait = 0
 
-    fac.GraphDefinitionRunner.__init__ = fast_init
-    try:
-        result = CliRunner().invoke(cli, ["run", str(graph), "/Patient?_id=1", "--fhir-base-url", BASE,
-                                          "--db-path", str(tmp_path / "db.sqlite"), "--log-file", str(tmp_path / "fq.log")])
-    finally:
-        fac.GraphDefinitionRunner.__init__ = orig
+    monkeypatch.setattr(fac.GraphDefinitionRunner, "__init__", fast_init)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "run",
+            str(graph),
+            "/Patient?_id=1",
+            "--fhir-base-url",
+            BASE,
+            "--db-path",
+            str(tmp_path / "db.sqlite"),
+            "--log-file",
+            str(tmp_path / "fq.log"),
+        ],
+    )
     assert result.exit_code == 1, result.output
     assert "partial results" in result.output
     assert pathlib.Path(tmp_path / "db.sqlite").exists()

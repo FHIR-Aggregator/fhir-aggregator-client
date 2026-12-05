@@ -610,7 +610,7 @@ class VocabularyRunner:
         timeout = httpx.Timeout(10.0, connect=60.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
             page_count = 1
-            url = f"{self.fhir_base_url}/{resource_type}?_count=1000&_total=accurate&_elements=category,code,type"
+            url: Optional[str] = f"{self.fhir_base_url}/{resource_type}?_count=1000&_total=accurate&_elements=category,code,type"
             while url:
                 if spinner:
                     spinner.text = f"Fetching {resource_type} page {page_count}"
