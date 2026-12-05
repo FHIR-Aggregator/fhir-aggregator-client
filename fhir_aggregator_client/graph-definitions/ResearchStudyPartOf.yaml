@@ -49,10 +49,12 @@ link:
   path: ResearchStudy.id
   sourceId: ResearchStudy
   targetId: MedicationAdministration
-
-# R5
+- params: part-of-study={ref}&_count=1000&_total=accurate
+  path: ResearchStudy.id
+  sourceId: ResearchStudy
+  targetId: Medication
 - params: _id={ref}&_count=1000&_total=accurate
-  path: MedicationAdministration.medication.reference.reference
+  path: MedicationAdministration.medicationReference.reference
   sourceId: MedicationAdministration
   targetId: Medication
 
