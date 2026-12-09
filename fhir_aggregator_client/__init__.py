@@ -53,6 +53,13 @@ class GoogleADCAuth:
         return {"Authorization": f"Bearer {token}"}
 
 
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+class IncompleteResultsError(RuntimeError):
+    """A query could not be retrieved completely; the results gathered so far are partial."""
+
+
 def is_google_healthcare_url(url: str) -> bool:
     hostname = (urlparse(url).hostname or "").lower()
     return hostname.endswith("healthcare.googleapis.com")
@@ -305,6 +312,8 @@ class GraphDefinitionRunner(ResourceDB):
         super().__init__(db_path)
         self.fhir_base_url = fhir_base_url
         self.max_requests = 10
+        self.max_retry = 5
+        self.retry_wait = 5.0  # seconds before the first retry; doubles each attempt
         self.debug = debug
         self.recurse_count = 0
         self._google_auth = GoogleADCAuth()
@@ -329,99 +338,80 @@ class GraphDefinitionRunner(ResourceDB):
         """
         Executes a FHIR query for a given URL, returns all pages as a list of resources.
 
+        Pages are followed until the server returns no `next` link; Bundle.total is never used to decide
+        completeness (it is an estimate on some servers). A page that cannot be fetched raises
+        IncompleteResultsError instead of returning a partial list: network errors and HTTP 429/5xx are
+        retried with backoff up to `max_retry` attempts, any other HTTP error fails immediately.
+
         Args:
             query_url (str): Fully constructed query URL.
             spinner (Halo): Spinner object to show progress. Defaults to None.
-            page_count (int): The current page count. Defaults to 0.
+            page_count (int): The number of pages already fetched. Defaults to 0.
 
         Returns:
             list: A list of resources from the query result.
+
+        Raises:
+            IncompleteResultsError: if any page of the query could not be retrieved.
+            RuntimeError: on HTTP 401.
         """
-        retry = 0
-        max_retry = 3
         log_every_n_pages = 10
-        while retry < max_retry:
-            async with httpx.AsyncClient() as client:
-                try:
-                    if self.debug:
-                        print(f"Querying: {query_url}")
-                    response = await client.get(
-                        query_url,
-                        timeout=300,
-                        headers=get_auth_headers_for_url(query_url, self._google_auth),
+        resources: list[dict[str, Any]] = []
+        url: Optional[str] = query_url
+        async with httpx.AsyncClient() as client:
+            while url:
+                query_result = await self._get_page(client, url, query_url, page_count + 1)
+                page_count += 1
+                entries = query_result.get("entry", [])
+                if len(entries) == 0:
+                    logging.info(f"No entries: {query_result}")
+                for entry in entries:
+                    # write to db
+                    self.add(entry["resource"])
+                    # return to caller
+                    resources.append(entry["resource"])
+                next_link = [link for link in query_result.get("link", []) if link["relation"] == "next"]
+                url = next_link[0]["url"] if next_link else None
+                if url and spinner and page_count % log_every_n_pages == 0:
+                    resource_type = entries[0]["resource"]["resourceType"] if entries else "unknown"
+                    spinner.info(f"Fetching {resource_type} page {page_count}")
+        if self.debug:
+            print(f"Query result: {len(resources)}")
+        return resources
+
+    async def _get_page(self, client: httpx.AsyncClient, url: str, query_url: str, page_number: int) -> dict[str, Any]:
+        """Fetch one page, retrying transient failures; raise if it cannot be fetched."""
+        last_error = ""
+        for attempt in range(1, self.max_retry + 1):
+            try:
+                if self.debug:
+                    print(f"Querying: {url}")
+                response = await client.get(url, timeout=300, headers=get_auth_headers_for_url(url, self._google_auth))
+                if response.status_code == 401:
+                    msg = (
+                        f"Authentication error (401 Unauthorized) for url: {url}. "
+                        "Your credentials have expired or are missing. "
+                        "Please re-authenticate (e.g. run 'gcloud auth application-default login') and verify your "
+                        "identity has IAM access to the target FHIR store."
                     )
-                    response.raise_for_status()
-                    page_count += 1
-                    query_result = response.json()
-                    resources = []
-                    next_link = [link for link in query_result.get("link", []) if link["relation"] == "next"]
-                    entries = query_result.get("entry", [])
-                    if len(entries) == 0:
-                        logging.info(f"No entries: {query_result}")
-                    for entry in entries:
-                        # write to db
-                        self.add(entry["resource"])
-                        # return to caller
-                        resources.append(entry["resource"])
-                    if next_link:
-                        if spinner and page_count % log_every_n_pages == 0:
-                            estimated_number_of_pages = "unknown"
-                            resource_type = "unknown"
-                            if entries:
-                                resource_type = entries[0]["resource"]["resourceType"]
-                            if "total" in query_result:
-                                estimated_number_of_pages = query_result["total"] // len(entries)
-                            spinner.info(f"Fetching {resource_type} page {page_count} of {estimated_number_of_pages}")
-                        for entry in await self.execute_query(next_link[0]["url"], spinner=spinner, page_count=page_count):
-                            resources.append(entry)
-
-                    if self.debug:
-                        print(f"Query result: {len(resources)}")
-                    return resources
-
-                except httpx.ReadTimeout as e:
-                    if retry == max_retry:
-                        logging.warning(f"ReadTimeout: {e} sleeping for 5 seconds. Retry: {retry}")
-                    await asyncio.sleep(5)
-                    retry += 1
-                except httpx.ConnectTimeout as e:
-                    if retry == max_retry:
-                        logging.warning(f"ConnectTimeout: {e} sleeping for 5 seconds. Retry: {retry}")
-                    await asyncio.sleep(5)
-                    retry += 1
-                except httpx.RemoteProtocolError as e:
-                    if retry == max_retry:
-                        logging.warning(f"RemoteProtocolError: {e} sleeping for 5 seconds. Retry: {retry}")
-                    await asyncio.sleep(5)
-                    retry += 1
-                except httpx.HTTPStatusError as e:
-                    err: httpx.HTTPStatusError = e
-                    if err.response.status_code in [503, 429]:
-                        if retry == max_retry:
-                            if self.debug:
-                                print(f"RemoteProtocolError: {e} sleeping for 5 seconds. Retry: {retry}")
-                            logging.warning(f"RemoteProtocolError: {e} sleeping for 5 seconds. Retry: {retry}")
-                        await asyncio.sleep(5)
-                        retry += 1
-                    elif err.response.status_code == 401:
-                        msg = (
-                            f"Authentication error (401 Unauthorized) for url: {query_url}. "
-                            "Your credentials have expired or are missing. "
-                            "Please re-authenticate (e.g. run 'gcloud auth application-default login') and verify your "
-                            "identity has IAM access to the target FHIR store."
-                        )
-                        logging.error(msg)
-                        if spinner:
-                            spinner.fail(msg)
-                        raise RuntimeError(msg) from e
-                    else:
-                        msg = f"HTTP {err.response.status_code} error for url: {query_url} - {e}"
-                        logging.warning(msg)
-                        if spinner:
-                            spinner.fail(msg)
-                        retry = max_retry
-
-        return []
+                    logging.error(msg)
+                    raise RuntimeError(msg)
+                if response.is_success:
+                    return response.json()
+                if response.status_code not in RETRYABLE_STATUS:
+                    raise IncompleteResultsError(
+                        f"HTTP {response.status_code} on page {page_number} of {query_url}; results for this query are incomplete"
+                    )
+                last_error = f"HTTP {response.status_code}"
+            except (httpx.TransportError, ValueError) as e:  # timeouts, connection and protocol errors, bad JSON
+                last_error = f"{type(e).__name__}: {e}"
+            logging.warning(f"page {page_number} of {query_url}: {last_error} (attempt {attempt}/{self.max_retry})")
+            if attempt < self.max_retry:
+                await asyncio.sleep(self.retry_wait * 2 ** (attempt - 1))
+        raise IncompleteResultsError(
+            f"page {page_number} of {query_url} failed after {self.max_retry} attempts ({last_error}); "
+            "results for this query are incomplete"
+        )
 
     async def process_link(self, link, parent_resources, visited, spinner):
         """
@@ -618,7 +608,7 @@ class VocabularyRunner:
         timeout = httpx.Timeout(10.0, connect=60.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
             page_count = 1
-            url = f"{self.fhir_base_url}/{resource_type}?_count=1000&_total=accurate&_elements=category,code,type"
+            url: Optional[str] = f"{self.fhir_base_url}/{resource_type}?_count=1000&_total=accurate&_elements=category,code,type"
             while url:
                 if spinner:
                     spinner.text = f"Fetching {resource_type} page {page_count}"
@@ -646,7 +636,7 @@ class VocabularyRunner:
                 next_link = next((link["url"] for link in data.get("link", []) if link["relation"] == "next"), None)
                 if next_link:
                     assert "write-fhir" not in next_link, f"Found write-fhir in from {url} next link: {next_link}"
-                url = str(next_link)
+                url = next_link
         return counts
 
     async def collect(self, resource_types: list[str], spinner: Halo = None) -> list:

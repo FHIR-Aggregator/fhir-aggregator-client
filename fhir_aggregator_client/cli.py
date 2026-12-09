@@ -15,6 +15,7 @@ from tabulate import tabulate
 
 from fhir_aggregator_client import (
     GraphDefinitionRunner,
+    IncompleteResultsError,
     setup_logging,
     ensure_our_directory,
     GoogleADCAuth,
@@ -261,8 +262,15 @@ def run(
     except Exception as e:
         logging.error(f"Error: {e}", exc_info=True)
         click.echo(_format_error(e), file=sys.stderr)
+        if isinstance(e, IncompleteResultsError):
+            click.secho(
+                f"error: the traversal did not complete; {runner.db_path} holds partial results. Re-run to retry.",
+                file=sys.stderr,
+                fg="red",
+            )
         if debug:
             raise e
+        sys.exit(1)
 
 
 @cli.group()

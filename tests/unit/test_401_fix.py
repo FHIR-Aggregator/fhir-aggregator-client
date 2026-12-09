@@ -45,13 +45,16 @@ def test_401_does_not_retry(httpx_mock: HTTPXMock) -> None:
     assert len(httpx_mock.get_requests()) == 1
 
 
-def test_non_auth_http_error_returns_empty(httpx_mock: HTTPXMock) -> None:
-    """A non-retryable, non-auth status (e.g. 500) keeps the old behavior: no
-    raise, returns an empty list after abandoning the query."""
+def test_non_auth_http_error_raises(httpx_mock: HTTPXMock) -> None:
+    """A server error that persists after retries must raise, not return an empty list
+    (an empty list is indistinguishable from "no results")."""
+    from fhir_aggregator_client import IncompleteResultsError
+
     url = "http://testserver/Patient?_id=123"
-    httpx_mock.add_response(url=url, status_code=500, json={"error": "boom"})
+    httpx_mock.add_response(url=url, status_code=500, json={"error": "boom"}, is_reusable=True)
 
     runner = GraphDefinitionRunner(fhir_base_url="http://testserver")
+    runner.retry_wait = 0
 
-    result = asyncio.run(runner.execute_query(url))
-    assert result == []
+    with pytest.raises(IncompleteResultsError):
+        asyncio.run(runner.execute_query(url))
