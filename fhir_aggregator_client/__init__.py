@@ -53,9 +53,6 @@ class GoogleADCAuth:
         return {"Authorization": f"Bearer {token}"}
 
 
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
-
-
 class IncompleteResultsError(RuntimeError):
     """A query could not be retrieved completely; the results gathered so far are partial."""
 
@@ -396,15 +393,15 @@ class GraphDefinitionRunner(ResourceDB):
                     )
                     logging.error(msg)
                     raise RuntimeError(msg)
-                if response.status_code in RETRYABLE_STATUS:
-                    last_error = f"HTTP {response.status_code}"
-                else:
-                    response.raise_for_status()
-                    return response.json()
+                response.raise_for_status()
+                return response.json()
             except httpx.HTTPStatusError as e:
-                raise IncompleteResultsError(
-                    f"HTTP {e.response.status_code} on page {page_number} of {query_url}; results for this query are incomplete"
-                ) from e
+                status = e.response.status_code
+                if status != 429 and not e.response.is_server_error:
+                    raise IncompleteResultsError(
+                        f"HTTP {status} on page {page_number} of {query_url}; results for this query are incomplete"
+                    ) from e
+                last_error = f"HTTP {status}"
             except (httpx.TransportError, ValueError) as e:  # timeouts, connection and protocol errors, bad JSON
                 last_error = f"{type(e).__name__}: {e}"
             logging.warning(f"page {page_number} of {query_url}: {last_error} (attempt {attempt}/{self.max_retry})")

@@ -49,12 +49,15 @@ def test_total_is_not_used_to_stop(httpx_mock: HTTPXMock, tmp_path) -> None:
     assert len(out) == 3
 
 
-@pytest.mark.parametrize("status", [500, 502, 503, 504, 429])
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504, 507])
 def test_transient_status_retried_then_succeeds(httpx_mock: HTTPXMock, tmp_path, status) -> None:
-    httpx_mock.add_response(url=PAGE1, status_code=status)
-    httpx_mock.add_response(url=PAGE1, json=bundle(["S1"]))
+    httpx_mock.add_response(url=PAGE1, json=bundle(["S1"], PAGE2))
+    httpx_mock.add_response(url=PAGE2, status_code=status, json=bundle(["error-body"]))
+    httpx_mock.add_response(url=PAGE2, json=bundle(["S2"], PAGE3))
+    httpx_mock.add_response(url=PAGE3, json=bundle(["S3"]))
     out = asyncio.run(runner(tmp_path).execute_query(PAGE1))
-    assert [r["id"] for r in out] == ["S1"]
+    assert [r["id"] for r in out] == ["S1", "S2", "S3"]
+    assert [str(request.url) for request in httpx_mock.get_requests()] == [PAGE1, PAGE2, PAGE2, PAGE3]
 
 
 @pytest.mark.parametrize("status", [500, 504])
@@ -75,14 +78,17 @@ def test_retry_exhaustion_on_timeouts_raises(httpx_mock: HTTPXMock, tmp_path) ->
     assert "ReadTimeout" in str(e.value) and "after 3 attempts" in str(e.value)
 
 
-def test_interrupted_pagination_raises(httpx_mock: HTTPXMock, tmp_path) -> None:
+@pytest.mark.parametrize("status", [500, 504, 507])
+def test_interrupted_pagination_raises(httpx_mock: HTTPXMock, tmp_path, status) -> None:
     """Page 1 succeeds, page 2 keeps failing: the query must fail, not return page 1 alone."""
     httpx_mock.add_response(url=PAGE1, json=bundle(["S1", "S2"], PAGE2))
     for _ in range(3):
-        httpx_mock.add_response(url=PAGE2, status_code=504)
+        httpx_mock.add_response(url=PAGE2, status_code=status)
     with pytest.raises(IncompleteResultsError) as e:
         asyncio.run(runner(tmp_path).execute_query(PAGE1))
     assert "page 2" in str(e.value)
+    assert f"after 3 attempts (HTTP {status})" in str(e.value)
+    assert [str(request.url) for request in httpx_mock.get_requests()] == [PAGE1, PAGE2, PAGE2, PAGE2]
 
 
 def test_interrupted_pagination_by_connection_error_raises(httpx_mock: HTTPXMock, tmp_path) -> None:
