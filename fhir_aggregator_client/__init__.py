@@ -396,15 +396,13 @@ class GraphDefinitionRunner(ResourceDB):
                     )
                     logging.error(msg)
                     raise RuntimeError(msg)
-                if response.status_code in RETRYABLE_STATUS:
-                    last_error = f"HTTP {response.status_code}"
-                else:
-                    response.raise_for_status()
+                if response.is_success:
                     return response.json()
-            except httpx.HTTPStatusError as e:
-                raise IncompleteResultsError(
-                    f"HTTP {e.response.status_code} on page {page_number} of {query_url}; results for this query are incomplete"
-                ) from e
+                if response.status_code not in RETRYABLE_STATUS:
+                    raise IncompleteResultsError(
+                        f"HTTP {response.status_code} on page {page_number} of {query_url}; results for this query are incomplete"
+                    )
+                last_error = f"HTTP {response.status_code}"
             except (httpx.TransportError, ValueError) as e:  # timeouts, connection and protocol errors, bad JSON
                 last_error = f"{type(e).__name__}: {e}"
             logging.warning(f"page {page_number} of {query_url}: {last_error} (attempt {attempt}/{self.max_retry})")
