@@ -67,6 +67,24 @@ def test_http_5xx_exhausted_raises(httpx_mock: HTTPXMock, tmp_path, status) -> N
     assert len(httpx_mock.get_requests()) == 3
 
 
+@pytest.mark.parametrize("status", [500, 503])
+def test_5xx_with_bundle_body_is_not_returned(httpx_mock: HTTPXMock, tmp_path, status) -> None:
+    """A 5xx response is retried even when its body parses as a Bundle."""
+    httpx_mock.add_response(url=PAGE1, status_code=status, json=bundle(["BAD"]))
+    httpx_mock.add_response(url=PAGE1, json=bundle(["S1"]))
+    out = asyncio.run(runner(tmp_path).execute_query(PAGE1))
+    assert [r["id"] for r in out] == ["S1"]
+    assert len(httpx_mock.get_requests()) == 2
+
+
+def test_5xx_with_bundle_body_exhausted_raises(httpx_mock: HTTPXMock, tmp_path) -> None:
+    for _ in range(3):
+        httpx_mock.add_response(url=PAGE1, status_code=500, json=bundle(["BAD"]))
+    with pytest.raises(IncompleteResultsError) as e:
+        asyncio.run(runner(tmp_path).execute_query(PAGE1))
+    assert "HTTP 500" in str(e.value) and "after 3 attempts" in str(e.value)
+
+
 def test_retry_exhaustion_on_timeouts_raises(httpx_mock: HTTPXMock, tmp_path) -> None:
     for _ in range(3):
         httpx_mock.add_exception(httpx.ReadTimeout("timed out"), url=PAGE1)
